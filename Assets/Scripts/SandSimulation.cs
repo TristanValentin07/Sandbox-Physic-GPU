@@ -4,7 +4,7 @@ using UnityEngine.InputSystem;
 
 public sealed class SandSimulation : MonoBehaviour
 {
-    private enum Cell { Empty, Sand, Water, Stone }
+    private enum Cell { Empty, Sand, Water, Stone, Lava}
 
     [SerializeField] private ComputeShader simulation;
     [SerializeField, Range(64, 1024)] private int width = 320;
@@ -16,10 +16,17 @@ public sealed class SandSimulation : MonoBehaviour
     private RenderTexture current;
     private RenderTexture next;
     private RenderTexture proposals;
+    private RenderTexture winners;
     private RenderTexture view;
+
     private int paintKernel;
     private int proposeKernel;
-    private int applyKernel;
+    private int resolveKernel;
+    private int clearKernel;
+    private int pushKernel;
+    private int renderKernel;
+    private int reactKernel;
+
     private int tick;
     private float elapsed;
     private bool paused;
@@ -40,11 +47,18 @@ public sealed class SandSimulation : MonoBehaviour
         runtimeShader = Instantiate(simulation);
         paintKernel = runtimeShader.FindKernel("Paint");
         proposeKernel = runtimeShader.FindKernel("Propose");
-        applyKernel = runtimeShader.FindKernel("Apply");
+        resolveKernel = runtimeShader.FindKernel("Resolve");
+        clearKernel = runtimeShader.FindKernel("Clear");
+        pushKernel = runtimeShader.FindKernel("Push");
+        renderKernel = runtimeShader.FindKernel("Render");
+        reactKernel = runtimeShader.FindKernel("React");
+
         current = CreateTexture(GraphicsFormat.R32_UInt);
         next = CreateTexture(GraphicsFormat.R32_UInt);
         proposals = CreateTexture(GraphicsFormat.R32_UInt);
+        winners = CreateTexture(GraphicsFormat.R32_UInt);
         view = CreateTexture(GraphicsFormat.R8G8B8A8_UNorm);
+
         runtimeShader.SetInts("size", width, height);
         ResetBoard();
     }
@@ -70,6 +84,7 @@ public sealed class SandSimulation : MonoBehaviour
             if (keyboard.digit2Key.wasPressedThisFrame) brush = Cell.Water;
             if (keyboard.digit3Key.wasPressedThisFrame) brush = Cell.Stone;
             if (keyboard.digit4Key.wasPressedThisFrame) brush = Cell.Empty;
+            if (keyboard.digit5Key.wasPressedThisFrame) brush = Cell.Lava;
             if (keyboard.spaceKey.wasPressedThisFrame) paused = !paused;
             if (keyboard.rKey.wasPressedThisFrame) ResetBoard();
         }
@@ -102,17 +117,40 @@ public sealed class SandSimulation : MonoBehaviour
 
     private void Step()
     {
-        // lit la grille puis arbitre avant de permuter les textures
         runtimeShader.SetInt("tick", tick++);
+        
+        runtimeShader.SetTexture(reactKernel, "current", current);
+        runtimeShader.SetTexture(reactKernel, "next", next);
+        Dispatch(reactKernel, width, height);
+        (current, next) = (next, current);
+        
+        //chaque particule choisit une direction candidate
         runtimeShader.SetTexture(proposeKernel, "current", current);
         runtimeShader.SetTexture(proposeKernel, "proposals", proposals);
         Dispatch(proposeKernel, width, height);
 
-        runtimeShader.SetTexture(applyKernel, "current", current);
-        runtimeShader.SetTexture(applyKernel, "moves", proposals);
-        runtimeShader.SetTexture(applyKernel, "next", next);
-        runtimeShader.SetTexture(applyKernel, "view", view);
-        Dispatch(applyKernel, width, height);
+        //chaque case vide arbitre le seul gagnant autorise a entrer
+        runtimeShader.SetTexture(resolveKernel, "current", current);
+        runtimeShader.SetTexture(resolveKernel, "moves", proposals);
+        runtimeShader.SetTexture(resolveKernel, "winners", winners);
+        Dispatch(resolveKernel, width, height);
+
+        //remet la grille de destination a vide
+        runtimeShader.SetTexture(clearKernel, "next", next);
+        Dispatch(clearKernel, width, height);
+
+        //chaque particule ecrit son etat a sa position finale (destination ou sur place)
+        runtimeShader.SetTexture(pushKernel, "current", current);
+        runtimeShader.SetTexture(pushKernel, "moves", proposals);
+        runtimeShader.SetTexture(pushKernel, "winners", winners);
+        runtimeShader.SetTexture(pushKernel, "next", next);
+        Dispatch(pushKernel, width, height);
+
+        //met a jour la texture d'affichage
+        runtimeShader.SetTexture(renderKernel, "current", next);
+        runtimeShader.SetTexture(renderKernel, "view", view);
+        Dispatch(renderKernel, width, height);
+
         (current, next) = (next, current);
     }
 
@@ -192,10 +230,11 @@ public sealed class SandSimulation : MonoBehaviour
             Cell.Water => "Eau",
             Cell.Stone => "Obstacle",
             Cell.Empty => "Gomme",
-            _ => "Sable"
+            Cell.Sand => "Sable",
+            Cell.Lava => "Lava",
         };
         GUI.Label(new Rect(12, 4, Screen.width - 24, 20),
-            "1 Sable   2 Eau   3 Roche   4 Gomme   |   " + selected);
+            "1 Sable   2 Eau   3 Roche   4 Gomme   5 Lava    |   " + selected);
         GUI.Label(new Rect(12, 23, Screen.width - 24, 20),
             "Clic gauche : peindre   Clic droit : effacer");
         GUI.Label(new Rect(12, 42, Screen.width - 24, 20),
@@ -207,8 +246,9 @@ public sealed class SandSimulation : MonoBehaviour
         Release(current);
         Release(next);
         Release(proposals);
+        Release(winners);
         Release(view);
-        current = next = proposals = view = null;
+        current = next = proposals = winners = view = null;
         if (runtimeShader != null)
             Destroy(runtimeShader);
         runtimeShader = null;
