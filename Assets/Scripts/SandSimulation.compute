@@ -1,0 +1,189 @@
+#pragma kernel Paint
+#pragma kernel Propose
+#pragma kernel Apply
+
+Texture2D<uint> current;
+Texture2D<uint> moves;
+RWTexture2D<uint> painted;
+RWTexture2D<uint> proposals;
+RWTexture2D<uint> next;
+RWTexture2D<float4> view;
+
+int2 size;
+int tick;
+int reset;
+int material;
+int radius;
+int2 brushStart;
+int2 brushEnd;
+int2 brushOrigin;
+
+static const uint empty = 0;
+static const uint sand = 1;
+static const uint water = 2;
+static const uint stone = 3;
+
+static const int2 offsets[6] =
+{
+    int2(0, 0), int2(0, -1), int2(-1, 0),
+    int2(1, 0), int2(-1, -1), int2(1, -1)
+};
+
+bool Inside(int2 cell)
+{
+    return all(cell >= 0) && all(cell < size);
+}
+
+uint Hash(int2 cell, uint seed)
+{
+    uint value = (uint)cell.x * 1597334677u ^ (uint)cell.y * 3812015801u ^ seed;
+    value = (value ^ (value >> 16)) * 2246822519u;
+    return value ^ (value >> 13);
+}
+
+float4 ColorFor(uint state, int2 cell)
+{
+    float shade = (Hash(cell, 31u) & 255u) / 255.0;
+    if (state == sand)
+        return float4(lerp(float3(0.75, 0.43, 0.16), float3(1.0, 0.80, 0.45), shade), 1);
+    if (state == water)
+        return float4(lerp(float3(0.04, 0.35, 0.65), float3(0.12, 0.62, 0.83), shade), 1);
+    if (state == stone)
+        return float4(lerp(float3(0.23, 0.24, 0.27), float3(0.37, 0.38, 0.42), shade), 1);
+    return float4(0.065, 0.083, 0.11, 1);
+}
+
+uint InitialState(int2 cell)
+{
+    float2 position = (cell + 0.5) / size;
+
+    if (cell.x == 0 || cell.x == size.x - 1 || cell.y == 0)
+        return stone;
+    if (position.x > 0.13 && position.x < 0.44 && abs(position.y - 0.56) < 0.012)
+        return stone;
+    if (position.x > 0.48 && position.x < 0.82 && abs(position.y - 0.38) < 0.012)
+        return stone;
+    if (position.y < 0.24 && abs(position.x - 0.66) < 0.009)
+        return stone;
+    if (position.x > 0.22 && position.x < 0.40 && position.y > 0.78 && position.y < 0.90)
+        return sand;
+    if (position.x > 0.60 && position.x < 0.76 && position.y > 0.67 && position.y < 0.81)
+        return water;
+    return empty;
+}
+
+[numthreads(8, 8, 1)]
+void Paint(uint3 thread : SV_DispatchThreadID)
+{
+    int2 cell = int2(thread.xy) + brushOrigin;
+    if (!Inside(cell))
+        return;
+
+    if (reset != 0)
+    {
+        uint state = InitialState(cell);
+        painted[cell] = state;
+        view[cell] = ColorFor(state, cell);
+        return;
+    }
+
+    // dessine aussi entre les positions successives de la souris
+    float2 stroke = brushEnd - brushStart;
+    float along = saturate(dot(cell - brushStart, stroke) / max(1.0, dot(stroke, stroke)));
+    float2 distance = cell - (brushStart + stroke * along);
+    if (dot(distance, distance) <= radius * radius)
+    {
+        painted[cell] = (uint)material;
+        view[cell] = ColorFor((uint)material, cell);
+    }
+}
+
+bool IsEmpty(int2 cell)
+{
+    if (!Inside(cell))
+        return false;
+    return current.Load(int3(cell, 0)) == empty;
+}
+
+[numthreads(8, 8, 1)]
+void Propose(uint3 thread : SV_DispatchThreadID)
+{
+    int2 cell = int2(thread.xy);
+    if (!Inside(cell))
+        return;
+
+    uint state = current.Load(int3(cell, 0));
+    uint move = 0;
+    if (state == sand || state == water)
+    {
+        // teste la chute puis les cotes pour leau puis les diagonales
+        uint side = Hash(cell, (uint)tick) & 1u;
+        uint first = 2u + side;
+        uint second = 3u - side;
+
+        if (IsEmpty(cell + offsets[1]))
+            move = 1;
+        else if (state == water && IsEmpty(cell + offsets[first]))
+            move = first;
+        else if (state == water && IsEmpty(cell + offsets[second]))
+            move = second;
+        else if (IsEmpty(cell + offsets[first + 2]))
+            move = first + 2;
+        else if (IsEmpty(cell + offsets[second + 2]))
+            move = second + 2;
+    }
+    proposals[cell] = move;
+}
+
+bool Proposed(int2 source, uint move)
+{
+    if (!Inside(source))
+        return false;
+    return moves.Load(int3(source, 0)) == move;
+}
+
+uint Winner(int2 cell)
+{
+    // departage les demandes sans ecriture partagee
+    if (Proposed(cell - offsets[1], 1))
+        return 1;
+
+    uint side = Hash(cell, (uint)tick ^ 947u) & 1u;
+    uint first = 2u + side;
+    uint second = 3u - side;
+
+    if (Proposed(cell - offsets[first], first))
+        return first;
+    if (Proposed(cell - offsets[second], second))
+        return second;
+    if (Proposed(cell - offsets[first + 2], first + 2))
+        return first + 2;
+    if (Proposed(cell - offsets[second + 2], second + 2))
+        return second + 2;
+    return 0;
+}
+
+[numthreads(8, 8, 1)]
+void Apply(uint3 thread : SV_DispatchThreadID)
+{
+    int2 cell = int2(thread.xy);
+    if (!Inside(cell))
+        return;
+
+    // chaque groupe de calcul produit une seule cellule par fil
+    uint state = current.Load(int3(cell, 0));
+    if (state == empty)
+    {
+        uint winner = Winner(cell);
+        if (winner != 0)
+            state = current.Load(int3(cell - offsets[winner], 0));
+    }
+    else if (state != stone)
+    {
+        uint move = moves.Load(int3(cell, 0));
+        if (move != 0 && Winner(cell + offsets[move]) == move)
+            state = empty;
+    }
+    next[cell] = state;
+    view[cell] = ColorFor(state, cell);
+}
